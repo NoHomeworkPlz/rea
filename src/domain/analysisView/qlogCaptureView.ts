@@ -1,11 +1,12 @@
+import { analysisViewPageFields } from "./analysisViewPageFields.js";
 import { z } from "zod";
 import {
   qlogCaptureFactsSchema,
   type QlogCaptureFacts,
 } from "../qlogCapture.js";
-import { err, ok, type Result } from "../result.js";
+import { ok, type Result } from "../result.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
-import { analysisViewInputError } from "./analysisViewErrors.js";
+import { invalidAnalysisView } from "./analysisViewErrors.js";
 import { pageViewCoverage } from "./analysisViewCoverage.js";
 
 const traceSchema = qlogCaptureFactsSchema.shape.traces.element;
@@ -14,19 +15,15 @@ export const qlogViewContextSchema = qlogCaptureFactsSchema.omit({
   traces: true,
 });
 export const qlogSummarySchema = qlogViewContextSchema.extend({
-  trace_count: z.number().int().nonnegative(),
-  retained_stream_count: z.number().int().nonnegative(),
-  loss_declaration_count: z.number().int().nonnegative(),
-  incomplete_fact_record_count: z.number().int().nonnegative(),
+  trace_count: z.int().nonnegative(),
+  retained_stream_count: z.int().nonnegative(),
+  loss_declaration_count: z.int().nonnegative(),
+  incomplete_fact_record_count: z.int().nonnegative(),
 });
 
 /** Select retained trace facts without copying event inventories or every contribution. */
-const pageRequestShape = {
-  kind: z.literal("qlog"),
-  offset: z.number().int().nonnegative().default(0),
-  limit: z.number().int().positive().default(64),
-};
-const traceSelectorShape = { trace_index: z.number().int().nonnegative() };
+const pageRequestShape = analysisViewPageFields("qlog");
+const traceSelectorShape = { trace_index: z.int().nonnegative() };
 const streamSelectorShape = {
   ...traceSelectorShape,
   stream_id: streamSchema.shape.stream_id,
@@ -74,9 +71,9 @@ const traceSummarySchema = traceSchema
     incomplete_fact_records: true,
   })
   .extend({
-    stream_count: z.number().int().nonnegative(),
-    loss_declaration_count: z.number().int().nonnegative(),
-    incomplete_fact_record_count: z.number().int().nonnegative(),
+    stream_count: z.int().nonnegative(),
+    loss_declaration_count: z.int().nonnegative(),
+    incomplete_fact_record_count: z.int().nonnegative(),
   });
 const streamSummarySchema = streamSchema
   .omit({
@@ -85,9 +82,9 @@ const streamSummarySchema = streamSchema
     reported_final_sizes: true,
   })
   .extend({
-    contribution_count: z.number().int().nonnegative(),
-    covered_range_count: z.number().int().nonnegative(),
-    reported_final_size_count: z.number().int().nonnegative(),
+    contribution_count: z.int().nonnegative(),
+    covered_range_count: z.int().nonnegative(),
+    reported_final_size_count: z.int().nonnegative(),
   });
 /** Each page advertises exactly the retained item contract for its facet. */
 export const qlogViewPageSchema = z.discriminatedUnion("facet", [
@@ -177,12 +174,6 @@ export const projectQlogCapturePage = (
   },
   AnalysisError
 > => {
-  const invalid = (field: string, message: string) =>
-    err(
-      analysisViewInputError([
-        { path: ["view", field], reason: "invalid_value", message },
-      ]),
-    );
   const slice = <T>(items: readonly T[]) =>
     items.slice(view.offset, view.offset + view.limit);
   let page: QlogViewPage;
@@ -198,9 +189,9 @@ export const projectQlogCapturePage = (
       (trace) => trace.trace_index === view.trace_index,
     );
     if (matches.length !== 1)
-      return invalid(
-        "trace_index",
+      return invalidAnalysisView(
         "Select one unambiguous retained trace index.",
+        "trace_index",
       );
     const trace = matches[0]!;
     if (view.facet === "streams") {
@@ -222,9 +213,9 @@ export const projectQlogCapturePage = (
           stream.direction === view.direction,
       );
       if (matches.length !== 1)
-        return invalid(
-          "stream_id",
+        return invalidAnalysisView(
           "Select one unambiguous retained stream ID and direction within the trace.",
+          "stream_id",
         );
       const stream = matches[0]!;
       if (view.facet === "contributions") {
