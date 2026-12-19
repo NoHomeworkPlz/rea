@@ -1,0 +1,160 @@
+name: Sync Fork
+
+# 自动把上游 morluto/rea 的 main 同步到本 fork 的 main。
+#
+# 触发方式：
+#   - 每天 UTC 03:17（北京时间 11:17）自动运行
+#   - 在仓库的 Actions 页面手动点击 “Run workflow”
+#
+# 两种模式（自动判断，无需改脚本）：
+#   1) 安全模式（默认，仅使用仓库自带的 GITHUB_TOKEN，无需任何配置）
+#      - 把代码、文档、配置等所有“非 workflow 文件”对齐到上游最新状态，
+#        同时完整保留本 fork 自己的 .github/workflows/ 目录（包括 sync.yml 和原有 workflow 文件）。
+#      - GITHUB_TOKEN 没有修改 workflow 文件的权限。上游一旦改了 .github/workflows/*，
+#        普通 merge 再 push 会被 GitHub 拒绝（“without workflows permission”）。
+#        安全模式构造的提交里完全不包含 workflow 文件的增删改，所以能正常推送。
+#      - 这是“快照式”同步：不会引入上游提交历史，fork 页面可能显示领先/落后于上游，
+#        但除 .github/workflows/ 外的文件内容与上游一致。你在 fork main 上对其它文件的本地改动会被上游版本覆盖。
+#   2) 完整模式（配置了 SYNC_TOKEN secret 时自动启用）
+#      - 使用你自己的 PAT，需要具备 Contents 读写 + Workflows 读写权限
+#        （classic PAT 则勾选 repo + workflow scope）。
+#      - 正常 git merge 上游：连 .github/workflows/ 一起同步，保留上游提交历史和本地改动；冲突则失败不推送。
+#      - 不配置 SYNC_TOKEN 时自动停留在安全模式，开箱即用。
+#
+# 冲突时工作流会失败，并且不会推送任何内容；请在本地解决冲突后再手动触发。
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # UTC 03:17 = 北京时间 11:17
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UPSTREAM_REPO: morluto/rea
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: main
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync with upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+          echo "Fetching ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} ..."
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+          OLD_HEAD="$(git rev-parse HEAD)"
+          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          echo "Fork     ${GITHUB_REPOSITORY}@${TARGET_BRANCH}: ${OLD_HEAD}"
+          echo "Upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}: ${UPSTREAM_SHA}"
+
+          # ---------------- 完整模式：配置了 SYNC_TOKEN ----------------
+          if [ -n "${SYNC_TOKEN:-}" ]; then
+            echo "Mode: full sync (SYNC_TOKEN is configured)"
+            if git merge-base --is-ancestor "${UPSTREAM_SHA}" "${OLD_HEAD}"; then
+              echo "Already up to date: ${UPSTREAM_SHA} is already included in ${TARGET_BRANCH}."
+              {
+                echo "### ✅ 已是最新"
+                echo
+                echo "上游 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` 没有新提交（\`${SHORT_SHA}\`）。"
+                echo
+                echo "同步模式：完整同步（已配置 \`SYNC_TOKEN\`）。"
+              } >> "${SUMMARY}"
+              exit 0
+            fi
+
+            if ! git merge --no-edit -m "chore(sync): merge upstream ${UPSTREAM_REPO}@${SHORT_SHA} [skip ci]" "${UPSTREAM_SHA}"; then
+              git merge --abort || true
+              echo "::error::合并上游时出现冲突，本次未推送任何更改。"
+              {
+                echo "### ❌ 自动合并失败：存在冲突"
+                echo
+                echo "本次未推送任何更改。请在本地把上游 \`${SHORT_SHA}\` 合并进 \`${TARGET_BRANCH}\` 并解决冲突，然后手动运行本工作流。"
+              } >> "${SUMMARY}"
+              exit 1
+            fi
+
+            git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+            echo "Synced: ${OLD_HEAD} -> $(git rev-parse --short HEAD) (full sync with upstream ${UPSTREAM_SHA})"
+            {
+              echo "### ✅ 同步完成（完整同步）"
+              echo
+              echo "- 上游：\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` \`${SHORT_SHA}\`"
+              echo "- 新提交：\`$(git rev-parse --short HEAD)\`"
+            } >> "${SUMMARY}"
+            exit 0
+          fi
+
+          # ---------------- 安全模式：仅使用自带 GITHUB_TOKEN ----------------
+          echo "Mode: safe sync (GITHUB_TOKEN only; .github/workflows will be kept as-is)"
+
+          # 不用普通 merge：直接构造一个“快照提交”——
+          # 非 workflow 文件完全对齐上游；.github/workflows 完全沿用当前 fork 的版本。
+          # 最终提交相对 OLD_HEAD 的 diff 里没有任何 workflow 文件变更，GITHUB_TOKEN 才能推送成功。
+          # 注意：除 .github/workflows/ 以外，fork main 上的本地修改会被上游版本覆盖。
+          INDEX_FILE="$(mktemp)"
+          rm -f "${INDEX_FILE}"
+          trap 'rm -f "${INDEX_FILE}"' EXIT
+          GIT_INDEX_FILE="${INDEX_FILE}" git read-tree "${UPSTREAM_SHA}"
+          GIT_INDEX_FILE="${INDEX_FILE}" git rm -r --cached --ignore-unmatch -q -f -- .github/workflows
+          if git cat-file -e "${OLD_HEAD}:.github/workflows" 2>/dev/null; then
+            GIT_INDEX_FILE="${INDEX_FILE}" git checkout "${OLD_HEAD}" -- .github/workflows
+          fi
+          NEW_TREE="$(GIT_INDEX_FILE="${INDEX_FILE}" git write-tree)"
+
+          if [ "${NEW_TREE}" = "$(git rev-parse "${OLD_HEAD}^{tree}")" ]; then
+            echo "Already up to date: fork already matches upstream (excluding .github/workflows)."
+            {
+              echo "### ✅ 已是最新"
+              echo
+              echo "fork 的内容已经与上游 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`（\`${SHORT_SHA}\`）一致（安全模式保留 \`.github/workflows/\` 不变）。"
+              echo
+              echo "> 如需要把上游的 workflow 文件更新也同步进来，请配置带 Workflows 写权限的 \`SYNC_TOKEN\` secret。"
+            } >> "${SUMMARY}"
+            exit 0
+          fi
+
+          NEW_COMMIT="$(git commit-tree "${NEW_TREE}" -p "${OLD_HEAD}" -m "chore(sync): sync upstream ${UPSTREAM_REPO}@${SHORT_SHA} [skip ci]")"
+
+          # 安全自检：这个提交绝不能包含任何 .github/workflows 下的变更，否则 GITHUB_TOKEN 会被拒绝。
+          if [ -n "$(git diff --name-only "${OLD_HEAD}" "${NEW_COMMIT}" -- .github/workflows)" ]; then
+            echo "::error::安全自检失败：同步提交包含 workflow 文件变更，已中止推送。"
+            exit 1
+          fi
+
+          git push origin "${NEW_COMMIT}:refs/heads/${TARGET_BRANCH}"
+          echo "Synced: ${OLD_HEAD} -> ${NEW_COMMIT} (safe sync with upstream ${UPSTREAM_SHA})"
+          {
+            echo "### ✅ 同步完成（安全模式）"
+            echo
+            echo "- 上游：\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` \`${SHORT_SHA}\`"
+            echo "- 新提交：\`$(git rev-parse --short "${NEW_COMMIT}")\`"
+            echo
+            echo "> 默认 \`GITHUB_TOKEN\` 不能修改 \`.github/workflows/\`，因此本次同步保留了 fork 原有的 workflow 文件。"
+            echo "> 如需把上游的 workflow 更新也一起同步，请配置带 Workflows 写权限的 \`SYNC_TOKEN\` secret。"
+          } >> "${SUMMARY}"
